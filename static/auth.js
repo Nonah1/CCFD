@@ -37,3 +37,5 @@ window.location.href = "/login"
 console.error("Error:", error)
 
 })
+
+})

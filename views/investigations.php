@@ -1,5 +1,5 @@
 <?php
-session_start();
+require_once '../api/session_setup.php';
 require_once '../api/dbconn.php';
 
 if (!isset($_SESSION['user_id'])) {
@@ -9,20 +9,23 @@ if (!isset($_SESSION['user_id'])) {
 
 $user_id = $_SESSION['user_id'];
 
-$openAlertsQuery = "SELECT fa.id, fa.fraud_probability, fa.alert_level, fa.alert_createdat, fa.reason, 
-                    t.amount, t.location, t.transaction_time, c.card_number, m.merchant_name, m.merchant_category 
+$openAlertsQuery = "SELECT fa.id AS alert_id, fa.fraud_probability, fa.alert_level, fa.alert_createdat, fa.reason, 
+                    t.amount, t.location, t.transaction_time, c.card_number, m.merchant_name, m.merchant_category,
+                    fr.*
                     FROM fraud_alert fa
-                    JOIN transaction t ON fa.transaction_id = t.id
+                    JOIN transactions t ON fa.transaction_id = t.id
                     JOIN card c ON t.card_id = c.id
                     JOIN merchant m ON t.merchant_id = m.id
+                    LEFT JOIN fraud_results fr ON fr.transaction_id = t.id
                     WHERE fa.alert_status = 'Open'
                     ORDER BY fa.alert_createdat DESC";
 $openAlerts = $conn->query($openAlertsQuery);
 
-$liveFeedQuery = "SELECT t.id, t.amount, t.fraud_flag, t.transaction_time, fa.reason, fa.alert_level, fa.alert_status 
-                    FROM transaction t 
+$liveFeedQuery = "SELECT t.id, t.amount, fr.fraud_flag, t.transaction_time, fa.reason, fa.alert_level, fa.alert_status 
+                    FROM transactions t 
+                    LEFT JOIN fraud_results fr ON fr.transaction_id = t.id 
                     LEFT JOIN fraud_alert fa ON t.id = fa.transaction_id 
-                    WHERE t.fraud_flag = 1 
+                    WHERE fr.fraud_flag = 1 
                     ORDER BY t.transaction_time DESC LIMIT 15";
 $liveFeed = $conn->query($liveFeedQuery);
 
@@ -42,9 +45,13 @@ $myInvestigationsQuery = "SELECT i.id as investigation_id, fa.id as alert_id, fa
                           t.amount, t.location, i.status 
                           FROM investigation i
                           JOIN fraud_alert fa ON i.alert_id = fa.id
-                          JOIN transaction t ON fa.transaction_id = t.id
+                          JOIN transactions t ON fa.transaction_id = t.id
                           WHERE i.user_id = $user_id AND i.status = 'In Progress'";
 $myInvestigations = $conn->query($myInvestigationsQuery);
+
+// For admins: get all users and their activity status
+$allUsersQuery = "SELECT id, first_name, last_name, email, role, created_at FROM users ORDER BY first_name ASC";
+$allUsers = $conn->query($allUsersQuery);
 ?>
 <!DOCTYPE html>
 <html lang="en">
@@ -144,14 +151,30 @@ $myInvestigations = $conn->query($myInvestigationsQuery);
                                         </td>
                                         <td style="font-weight: 700; color: var(--danger);"><?php echo number_format($row['fraud_probability'], 1); ?>%</td>
                                         <td class="small"><?php echo htmlspecialchars($row['merchant_name']); ?></td>
-                                        <td style="font-weight: 700;">$<?php echo number_format($row['amount'], 2); ?></td>
+                                        <td style="font-weight: 700;">Ksh<?php echo number_format($row['amount'], 2); ?></td>
                                         <td style="font-size: 12px; max-width: 150px;"><?php echo htmlspecialchars($row['reason'] ?? 'N/A'); ?></td>
                                         <td>
                                             <form action="../api/investigate.php" method="POST" style="margin:0;">
                                                 <input type="hidden" name="action" value="claim">
-                                                <input type="hidden" name="alert_id" value="<?php echo $row['id']; ?>">
+                                                <input type="hidden" name="alert_id" value="<?php echo $row['alert_id']; ?>">
                                                 <button type="submit" class="btn btn-claim">Claim</button>
                                             </form>
+                                            <button class="btn btn-ghost view-details" data-details='<?php echo json_encode([
+                                                'alert_id' => $row['id'],
+                                                'transaction_time' => $row['transaction_time'] ?? null,
+                                                'amount' => $row['amount'] ?? null,
+                                                'merchant' => $row['merchant_name'] ?? null,
+                                                'category' => $row['merchant_category'] ?? null,
+                                                'card' => substr($row['card_number'] ?? '', -4),
+                                                'fraud_probability' => $row['fraud_probability'] ?? null,
+                                                'rf_probability' => $row['rf_probability'] ?? null,
+                                                'if_anomaly_score' => $row['if_anomaly_score'] ?? null,
+                                                'cluster_label' => $row['cluster_label'] ?? null,
+                                                'rf_prediction' => $row['rf_prediction'] ?? null,
+                                                'if_prediction' => $row['if_prediction'] ?? null,
+                                                'reason' => $row['reason'] ?? null,
+                                                'hybrid_log' => $row['hybrid_log'] ?? null
+                                            ]); ?>' style="margin-left:6px; padding:6px 10px; font-size:12px;">View</button>
                                         </td>
                                     </tr>
                                     <?php endwhile; ?>
@@ -162,41 +185,93 @@ $myInvestigations = $conn->query($myInvestigationsQuery);
                         </table>
                     </div>
 
-                    <h3 style="margin-top: 30px;">My Active Investigations</h3>
+                    <h3 style="margin-top: 30px;">
+                        <?php if (isset($_SESSION['role']) && $_SESSION['role'] === 'admin'): ?>
+                            User Management
+                        <?php else: ?>
+                            My Active Investigations
+                        <?php endif; ?>
+                    </h3>
                     <div style="overflow-x: auto;">
                         <table>
                             <thead>
                                 <tr>
-                                    <th>Inv ID</th>
-                                    <th>Amount</th>
-                                    <th>Location</th>
-                                    <th>Decision & Action</th>
+                                    <?php if (isset($_SESSION['role']) && $_SESSION['role'] === 'admin'): ?>
+                                        <th>Name</th>
+                                        <th>Email</th>
+                                        <th>Role</th>
+                                        <th>Created</th>
+                                        <th>Status</th>
+                                        <th>Action</th>
+                                    <?php else: ?>
+                                        <th>Inv ID</th>
+                                        <th>Amount</th>
+                                        <th>Location</th>
+                                        <th>Decision & Action</th>
+                                    <?php endif; ?>
                                 </tr>
                             </thead>
                             <tbody>
-                                <?php if ($myInvestigations && $myInvestigations->num_rows > 0): ?>
-                                    <?php while($row = $myInvestigations->fetch_assoc()): ?>
-                                    <tr>
-                                        <td>#<?php echo $row['investigation_id']; ?></td>
-                                        <td style="font-weight: 700;">$<?php echo number_format($row['amount'], 2); ?></td>
-                                        <td class="small"><?php echo htmlspecialchars($row['location']); ?></td>
-                                        <td>
-                                            <form action="../api/investigate.php" method="POST" style="display: flex; gap: 8px;">
-                                                <input type="hidden" name="action" value="resolve">
-                                                <input type="hidden" name="investigation_id" value="<?php echo $row['investigation_id']; ?>">
-                                                <input type="hidden" name="alert_id" value="<?php echo $row['alert_id']; ?>">
-                                                <input type="text" name="notes" placeholder="Case Notes..." required class="inv-input" style="flex: 1; margin: 0;">
-                                                <select name="decision" required class="inv-select" style="width: 120px; margin: 0;">
-                                                    <option value="Confirmed Fraud">FRAUD</option>
-                                                    <option value="False Alarm">LEGIT</option>
-                                                </select>
-                                                <button type="submit" class="btn btn-claim">Submit</button>
-                                            </form>
-                                        </td>
-                                    </tr>
-                                    <?php endwhile; ?>
+                                <?php if (isset($_SESSION['role']) && $_SESSION['role'] === 'admin'): ?>
+                                    <!-- Admin User Management View -->
+                                    <?php if ($allUsers && $allUsers->num_rows > 0): ?>
+                                        <?php while($row = $allUsers->fetch_assoc()): ?>
+                                        <tr>
+                                            <td><strong><?php echo htmlspecialchars($row['first_name'] . ' ' . $row['last_name']); ?></strong></td>
+                                            <td><?php echo htmlspecialchars($row['email']); ?></td>
+                                            <td>
+                                                <span class="badge-<?php echo ($row['role'] === 'admin') ? 'critical' : 'medium'; ?>">
+                                                    <?php echo strtoupper($row['role']); ?>
+                                                </span>
+                                            </td>
+                                            <td style="font-size: 12px; color: #7f8c8d;">
+                                                <?php echo date('M d, Y', strtotime($row['created_at'])); ?>
+                                            </td>
+                                            <td>
+                                                <span class="badge-success" style="display: inline-block;">ACTIVE</span>
+                                            </td>
+                                            <td>
+                                                <?php if ($row['id'] !== $_SESSION['user_id']): ?>
+                                                <form action="../api/user_management.php" method="POST" style="margin:0; display: inline;">
+                                                    <input type="hidden" name="action" value="delete_user">
+                                                    <input type="hidden" name="user_id" value="<?php echo $row['id']; ?>">
+                                                    <button type="submit" class="btn btn-danger" onclick="return confirm('Are you sure you want to remove this user?');" style="padding: 6px 12px; font-size: 12px;">Remove</button>
+                                                </form>
+                                                <?php else: ?>
+                                                <span style="font-size: 12px; color: #bdc3c7;">Current User</span>
+                                                <?php endif; ?>
+                                            </td>
+                                        </tr>
+                                        <?php endwhile; ?>
+                                    <?php else: ?>
+                                        <tr><td colspan="6" style="padding: 20px; text-align: center; color: #bdc3c7;">No users found.</td></tr>
+                                    <?php endif; ?>
                                 <?php else: ?>
-                                    <tr><td colspan="4" style="padding: 20px; text-align: center; color: #bdc3c7;">No active investigations.</td></tr>
+                                    <!-- Analyst Investigations View -->
+                                    <?php if ($myInvestigations && $myInvestigations->num_rows > 0): ?>
+                                        <?php while($row = $myInvestigations->fetch_assoc()): ?>
+                                        <tr>
+                                            <td>#<?php echo $row['investigation_id']; ?></td>
+                                            <td style="font-weight: 700;">Ksh<?php echo number_format($row['amount'], 2); ?></td>
+                                            <td class="small"><?php echo htmlspecialchars($row['location']); ?></td>
+                                            <td>
+                                                <form action="../api/investigate.php" method="POST" style="display: flex; gap: 8px;">
+                                                    <input type="hidden" name="action" value="resolve">
+                                                    <input type="hidden" name="investigation_id" value="<?php echo $row['investigation_id']; ?>">
+                                                    <input type="hidden" name="alert_id" value="<?php echo $row['alert_id']; ?>">
+                                                    <input type="text" name="notes" placeholder="Case Notes..." required class="inv-input" style="flex: 1; margin: 0;">
+                                                    <select name="decision" required class="inv-select" style="width: 120px; margin: 0;">
+                                                        <option value="Confirmed Fraud">FRAUD</option>
+                                                        <option value="False Alarm">LEGIT</option>
+                                                    </select>
+                                                    <button type="submit" class="btn btn-claim">Submit</button>
+                                                </form>
+                                            </td>
+                                        </tr>
+                                        <?php endwhile; ?>
+                                    <?php else: ?>
+                                        <tr><td colspan="4" style="padding: 20px; text-align: center; color: #bdc3c7;">No active investigations.</td></tr>
+                                    <?php endif; ?>
                                 <?php endif; ?>
                             </tbody>
                         </table>
@@ -215,7 +290,7 @@ $myInvestigations = $conn->query($myInvestigationsQuery);
                                         <strong>#<?php echo $row['id']; ?></strong>
                                         <span class="feed-time"><?php echo date('H:i:s', strtotime($row['transaction_time'])); ?></span>
                                     </div>
-                                    <div style="font-weight: 800; font-size: 16px; color: var(--primary-color);">$<?php echo number_format($row['amount'], 2); ?></div>
+                                    <div style="font-weight: 800; font-size: 16px; color: var(--primary-color);">Ksh<?php echo number_format($row['amount'], 2); ?></div>
                                     <div style="font-size: 11px; color: var(--text-muted); margin-top: 4px;"><?php echo htmlspecialchars($row['reason'] ?? 'AI Detection'); ?></div>
                                 </div>
                                 <div style="text-align: right; min-width: 80px;">
@@ -238,6 +313,16 @@ $myInvestigations = $conn->query($myInvestigationsQuery);
     </div>
 
     <script src="../static/dashboard.js"></script>
+    <script src="../static/ui.js" defer></script>
+    <script>
+    document.addEventListener('DOMContentLoaded', function(){
+        <?php if (isset($_GET['success'])): ?>
+            showPopup('Success', <?php echo json_encode($_GET['success']); ?>, 'success');
+        <?php endif; ?>
+        <?php if (isset($_GET['error'])): ?>
+            showPopup('Error', <?php echo json_encode($_GET['error']); ?>, 'error');
+        <?php endif; ?>
+    });
+    </script>
 </body>
-</html>
 </html>

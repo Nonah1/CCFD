@@ -1,13 +1,32 @@
 <?php
-session_start();
+require_once 'session_setup.php';
 require_once 'dbconn.php';
 
-if ($_SERVER["REQUEST_METHOD"] == "POST") {
+function redirectWithMessage(string $url, string $key, string $message): void {
+    $separator = strpos($url, '?') === false ? '?' : '&';
+    header("Location: {$url}{$separator}{$key}=" . urlencode($message));
+    exit();
+}
+
+if ($_SERVER["REQUEST_METHOD"] === "POST") {
     $action = $_POST['action'] ?? '';
 
     if ($action === 'login') {
-        $email = $_POST['email'] ?? '';
+        // CSRF protection for login
+        $token = $_POST['csrf_token'] ?? '';
+        if (!hash_equals($_SESSION['csrf_token'] ?? '', $token)) {
+            redirectWithMessage('../views/login.php', 'error', 'Invalid session token.');
+        }
+        $email = trim(strtolower($_POST['email'] ?? ''));
         $password = $_POST['password'] ?? '';
+
+        if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
+            redirectWithMessage('../views/login.php', 'error', 'Please enter a valid email address.');
+        }
+
+        if ($password === '') {
+            redirectWithMessage('../views/login.php', 'error', 'Please enter your password.');
+        }
 
         $stmt = $conn->prepare("SELECT id, password, role, first_name FROM users WHERE email = ?");
         if ($stmt) {
@@ -20,39 +39,57 @@ if ($_SERVER["REQUEST_METHOD"] == "POST") {
                 $stmt->fetch();
                 
                 if (password_verify($password, $hashed_password)) {
+                    session_regenerate_id(true);
                     $_SESSION['user_id'] = $id;
                     $_SESSION['role'] = $role;
                     $_SESSION['email'] = $email;
                     $_SESSION['first_name'] = $first_name;
                     
                     if ($role === 'admin') {
-                        header("Location: ../views/management.php");
-                    } else {
-                        header("Location: ../views/investigations.php");
+                        redirectWithMessage('../views/management.php', 'success', 'Welcome back, admin.');
                     }
-                    exit();
-                } else {
-                    header("Location: ../views/login.php?error=Invalid credentials.");
-                    exit();
+
+                    redirectWithMessage('../views/investigations.php', 'success', 'Welcome back.');
                 }
-            } else {
-                header("Location: ../views/login.php?error=No account found with that email.");
-                exit();
+
+                redirectWithMessage('../views/login.php', 'error', 'Invalid credentials.');
             }
-            $stmt->close();
-        }
-    } elseif ($action === 'signup') {
-        // only Admins can create new users
-        if (!isset($_SESSION['user_id']) || $_SESSION['role'] !== 'admin') {
-            header("Location: ../views/login.php?error=Unauthorized action.");
-            exit();
+
+            redirectWithMessage('../views/login.php', 'error', 'No account found with that email.');
         }
 
-        $first_name = $_POST['first_name'] ?? '';
-        $last_name = $_POST['last_name'] ?? '';
-        $email = $_POST['email'] ?? '';
+        redirectWithMessage('../views/login.php', 'error', 'Unable to validate credentials at this time.');
+    } elseif ($action === 'signup') {
+        // CSRF protection for signup
+        $token = $_POST['csrf_token'] ?? '';
+        if (!hash_equals($_SESSION['csrf_token'] ?? '', $token)) {
+            redirectWithMessage('../views/management.php', 'error', 'Invalid session token.');
+        }
+        if (!isset($_SESSION['user_id']) || $_SESSION['role'] !== 'admin') {
+            redirectWithMessage('../views/login.php', 'error', 'Unauthorized action.');
+        }
+
+        $first_name = trim($_POST['first_name'] ?? '');
+        $last_name = trim($_POST['last_name'] ?? '');
+        $email = trim(strtolower($_POST['email'] ?? ''));
         $password = $_POST['password'] ?? '';
         $role = $_POST['role'] ?? 'analyst';
+
+        if ($first_name === '' || $last_name === '' || !filter_var($email, FILTER_VALIDATE_EMAIL) || strlen($password) < 8) {
+            redirectWithMessage('../views/management.php', 'error', 'Provide valid name, email, and a password with at least 8 characters.');
+        }
+
+        $check = $conn->prepare("SELECT id FROM users WHERE email = ?");
+        if ($check) {
+            $check->bind_param("s", $email);
+            $check->execute();
+            $check->store_result();
+
+            if ($check->num_rows > 0) {
+                redirectWithMessage('../views/management.php', 'error', 'That email is already registered.');
+            }
+            $check->close();
+        }
 
         $hashed_password = password_hash($password, PASSWORD_DEFAULT);
 
@@ -61,26 +98,21 @@ if ($_SERVER["REQUEST_METHOD"] == "POST") {
             $stmt->bind_param("sssss", $first_name, $last_name, $email, $hashed_password, $role);
             
             if ($stmt->execute()) {
-                header("Location: ../views/management.php?status=user_created");
-                exit();
-            } else {
-                header("Location: ../views/management.php?error=Email already exists.");
-                exit();
+                redirectWithMessage('../views/management.php', 'success', 'User account created successfully.');
             }
-            $stmt->close();
-        } else {
-            header("Location: ../views/management.php?error=Database error.");
-            exit();
+
+            redirectWithMessage('../views/management.php', 'error', 'Unable to create user account.');
         }
+
+        redirectWithMessage('../views/management.php', 'error', 'Unable to save user details.');
     }
-} elseif ($_SERVER["REQUEST_METHOD"] == "GET") {
+} elseif ($_SERVER["REQUEST_METHOD"] === "GET") {
     $action = $_GET['action'] ?? '';
     
     if ($action === 'logout') {
         session_unset();
         session_destroy();
-        header("Location: ../views/login.php");
-        exit();
+        redirectWithMessage('../views/login.php', 'success', 'Logged out successfully.');
     }
 }
 

@@ -1,219 +1,277 @@
 <?php
-// api/gateway.php
 require_once 'dbconn.php';
 
-// If connection failed, return JSON error instead of dying
-if ($conn->connect_error) {
-    header('Content-Type: application/json');
-    die(json_encode(["status" => "error", "message" => "Database Connection Failed: " . $conn->connect_error]));
-}
-
-// Ensure only JSON is output
 header('Content-Type: application/json');
 
-if ($_SERVER["REQUEST_METHOD"] !== "POST") {
-    echo json_encode(["status" => "error", "message" => "Invalid request method."]);
+if ($conn->connect_error) {
+    echo json_encode([
+        "status" => "error",
+        "message" => "Database Connection Failed: " . $conn->connect_error
+    ]);
     exit;
 }
 
-$json = file_get_contents('php://input');
-$data = json_decode($json, true);
+if ($_SERVER["REQUEST_METHOD"] !== "POST") {
+    echo json_encode(["status" => "error", "message" => "Invalid request method"]);
+    exit;
+}
+
+$data = json_decode(file_get_contents("php://input"), true);
 
 if (!$data) {
-    echo json_encode(["status" => "error", "message" => "Invalid JSON Payload"]);
+    echo json_encode(["status" => "error", "message" => "Invalid JSON"]);
     exit;
 }
 
-// raw data from terminal
-$card_id = (int) ($data['card_id'] ?? 1);
-$merchant_id = (int) ($data['merchant_id'] ?? 1);
-$raw_amount = (float) ($data['amount'] ?? 0);
+/* INPUTS*/
+$card_id = (int)($data['card_id'] ?? 1);
+$merchant_id = (int)($data['merchant_id'] ?? 1);
+$amount_val = (float)($data['amount'] ?? 0);
 
-// Initialize AI result variables with defaults
-$result = "Legitimate";
-$fraud_probability = 0.0;
-$explain_reason = "Standard Transaction";
-
-//FEATURE ENGINEERING: Query DB to build the AI profile
-
-// Get Merchant Category
-$stmt = $conn->prepare("SELECT merchant_category FROM merchant WHERE id = ?");
+/*MERCHANT DATA*/
+$stmt = $conn->prepare("SELECT merchant_category, merchant_country, merchant_location FROM merchant WHERE id = ?");
 $stmt->bind_param("i", $merchant_id);
 $stmt->execute();
-$merchant_res = $stmt->get_result()->fetch_assoc();
-$merchant_category = $merchant_res['merchant_category'] ?? 'Grocery';
-$category = escapeshellarg($merchant_category);
+$merchant = $stmt->get_result()->fetch_assoc();
 
-// Get Customer Age
-$stmt = $conn->prepare("SELECT c.date_of_birth, c.trust_score FROM customer c JOIN card on c.id = card.customer_id WHERE card.id = ?");
+$merchant_category = $merchant['merchant_category'] ?? 'Grocery';
+$merchant_country = $merchant['merchant_country'] ?? 'Kenya';
+$merchant_location = $merchant['merchant_location'] ?? 'Nairobi';
+
+/* -----------------------------
+   CUSTOMER DATA
+------------------------------*/
+$stmt = $conn->prepare("
+    SELECT c.date_of_birth, c.trust_score, c.country
+    FROM customer c
+    JOIN card ON c.id = card.customer_id
+    WHERE card.id = ?
+");
 $stmt->bind_param("i", $card_id);
 $stmt->execute();
-$cust_res = $stmt->get_result()->fetch_assoc();
+$customer = $stmt->get_result()->fetch_assoc();
 
-// Calculate age from DOB
-$dob_string = $cust_res['date_of_birth'] ?? '1990-01-01';
-$dob = new DateTime($dob_string);
-$now = new DateTime();
-$age = escapeshellarg($now->diff($dob)->y);
-$deviceScore = escapeshellarg($cust_res['trust_score'] ?? 100);
+$dob = new DateTime($customer['date_of_birth'] ?? '1990-01-01');
+$age_val = (int)(new DateTime())->diff($dob)->y;
 
-// Calculate 24-Hour Velocity (Count transactions in last 24h)
-$stmt = $conn->prepare("SELECT COUNT(*) as velocity FROM transaction WHERE card_id = ? AND transaction_time >= NOW() - INTERVAL 1 DAY");
+$deviceScore_val = (float)($customer['trust_score'] ?? 100);
+$cust_country = $customer['country'] ?? 'Kenya';
+
+/* -----------------------------
+   FEATURE ENGINEERING
+------------------------------*/
+$hour_val = (int)date('H');
+
+$stmt = $conn->prepare("SELECT COUNT(*) as v FROM transactions WHERE card_id = ? AND transaction_time >= NOW() - INTERVAL 1 DAY");
 $stmt->bind_param("i", $card_id);
 $stmt->execute();
-$vel_res = $stmt->get_result()->fetch_assoc();
-$velocity = escapeshellarg($vel_res['velocity'] ?? 0);
+$velocity_val = (int)$stmt->get_result()->fetch_assoc()['v'];
 
-// Set standard transaction vars
-$amount = escapeshellarg($raw_amount);
-$hour = escapeshellarg((int) date('H')); // Current hour
-$foreign = escapeshellarg(0);
-$mismatch = escapeshellarg(0);
+$foreign_val = (strtolower($cust_country) !== strtolower($merchant_country)) ? 1 : 0;
 
-// ! Execute the Python AI Engine
-$command = "python ../ai_engine/predictor.py --amount $amount --velocity $velocity --foreign $foreign --device_score $deviceScore --mismatch $mismatch --age $age --hour $hour --category $category 2>&1";
-$output = shell_exec($command);
+$stmt = $conn->prepare("SELECT location FROM transactions WHERE card_id = ? ORDER BY transaction_time DESC LIMIT 1");
+$stmt->bind_param("i", $card_id);
+$stmt->execute();
+$last = $stmt->get_result()->fetch_assoc();
 
-if ($output === null || strpos($output, 'not recognized') !== false) {
-    $command = "py ../ai_engine/predictor.py --amount $amount --velocity $velocity --foreign $foreign --device_score $deviceScore --mismatch $mismatch --age $age --hour $hour --category $category 2>&1";
-    $output = shell_exec($command);
-}
+$mismatch_val = ($last && strtolower($last['location']) !== strtolower($merchant_location)) ? 1 : 0;
 
-// 1. HEURISTIC RULES ENGINE (Overrides ML for specific patterns)
-$result = "Legitimate";
+/* -----------------------------
+   DEFAULT MODEL OUTPUTS
+------------------------------*/
+$result = "LEGITIMATE";
 $fraud_probability = 5.0;
-$explain_reason = "AI: Normal behavioral pattern";
-
-// Initialize ai var for the db
 $rule_flag = 0;
-$logistic_score = 0.0;
+$rf_probability = 0.0;
 $cluster_label = 0;
+$if_anomaly_score = 0.0;
+$explain_reason = "Normal transaction pattern";
 
-// rule a: Velocity (Swiped more than 3 times in an hour)
-if ($velocity > 3) {
+/* -----------------------------
+   MICRO SERVICE (IF ANY)
+------------------------------*/
+$payload = json_encode([
+    "amount" => $amount_val,
+    "velocity" => $velocity_val,
+    "foreign" => $foreign_val,
+    "device_score" => $deviceScore_val,
+    "mismatch" => $mismatch_val,
+    "age" => $age_val,
+    "hour" => $hour_val,
+    "category" => $merchant_category
+]);
+
+$ch = curl_init("http://127.0.0.1:5000/predict");
+curl_setopt_array($ch, [
+    CURLOPT_RETURNTRANSFER => true,
+    CURLOPT_POST => true,
+    CURLOPT_POSTFIELDS => $payload,
+    CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
+    CURLOPT_TIMEOUT_MS => 2000
+]);
+
+$response = curl_exec($ch);
+curl_close($ch);
+
+if ($response) {
+    $res = json_decode($response, true);
+
+    if (($res['status'] ?? '') === 'success') {
+        $rf_probability = (float)$res['fraud_probability'];
+        $cluster_label = (int)$res['anomaly_flag'];
+        $rule_flag = (int)$res['rule_flag'];
+        $if_anomaly_score = (float)($res['anomaly_score'] ?? 0);
+
+        $fraud_probability = $rf_probability * 100;
+        $explain_reason = $res['hybrid_log'] ?? $explain_reason;
+
+        if (!empty($res['is_fraud'])) {
+            $result = "FRAUD";
+        }
+    }
+}
+
+/* -----------------------------
+   HEURISTIC RULES
+------------------------------*/
+if ($velocity_val > 3) {
     $result = "FRAUD";
-    $fraud_probability = 89.0;
+    $fraud_probability = 89;
     $rule_flag = 1;
-    $explain_reason = "Rule: High Velocity Attack detected (3+ swipes/hr)";
+    $explain_reason = "High velocity attack";
 }
 
-// Rule b: Trust Score Protection (Using customer data)
-$custQuery = $conn->query("SELECT trust_score FROM customer c JOIN card cd ON c.id = cd.customer_id WHERE cd.id = $card_id");
-if ($custQuery && $custRow = $custQuery->fetch_assoc()) {
-    if ($custRow['trust_score'] < 60 && $raw_amount > 100) {
+if ($foreign_val && $amount_val > 100) {
+    $result = "FRAUD";
+    $fraud_probability = 88;
+    $rule_flag = 1;
+}
+
+if ($mismatch_val && $amount_val > 100) {
+    $result = "FRAUD";
+    $fraud_probability = 90;
+    $rule_flag = 1;
+}
+
+if ($deviceScore_val < 60 && $amount_val > 100) {
+    $result = "FRAUD";
+    $fraud_probability = 82;
+    $rule_flag = 1;
+}
+
+/* -----------------------------
+   DYNAMIC RULES
+------------------------------*/
+$rules = $conn->query("SELECT * FROM rule WHERE is_active = 1");
+
+while ($r = $rules->fetch_assoc()) {
+    $val = match ($r['parameter']) {
+        'amount' => $amount_val,
+        'velocity' => $velocity_val,
+        'trust_score' => $deviceScore_val,
+        'age' => $age_val,
+        default => 0
+    };
+
+    $trigger = false;
+
+    if ($r['operator'] === '>' && $val > $r['threshold_value']) $trigger = true;
+    if ($r['operator'] === '<' && $val < $r['threshold_value']) $trigger = true;
+    if ($r['operator'] === '>= ' && $val >= $r['threshold_value']) $trigger = true;
+
+    if ($trigger) {
         $result = "FRAUD";
-        $fraud_probability = 82.0;
+        $fraud_probability = 95;
         $rule_flag = 1;
-        $explain_reason = "Rule: Low Trust Score Transaction Limit";
+        $explain_reason = "Rule: " . $r['rule_name'];
     }
 }
 
-// 4.5 DYNAMIC RULES ENGINE (Loaded from Dashboard)
-$dynamicRules = $conn->query("SELECT * FROM rule WHERE is_active = 1");
-while ($dRule = $dynamicRules->fetch_assoc()) {
-    $p = $dRule['parameter'];
-    $o = $dRule['operator'];
-    $t = (float)$dRule['threshold_value'];
-    
-    // Map parameter strings to actual variables
-    $currentVal = 0;
-    if ($p === 'amount') $currentVal = $raw_amount;
-    if ($p === 'velocity') $currentVal = (int)$vel_res['velocity'];
-    if ($p === 'trust_score') $currentVal = (float)($custRow['trust_score'] ?? 100);
-    if ($p === 'age') $currentVal = (int)$now->diff($dob)->y;
-    
-    $triggered = false;
-    if ($o === '>' && $currentVal > $t) $triggered = true;
-    if ($o === '<' && $currentVal < $t) $triggered = true;
-    if ($o === '=' && $currentVal == $t) $triggered = true;
-    if ($o === '>=' && $currentVal >= $t) $triggered = true;
+/* -----------------------------
+   SAVE TRANSACTION
+------------------------------*/
+$is_fraud = ($result === "FRAUD") ? 1 : 0;
 
-    if ($triggered) {
-        $result = "FRAUD";
-        $fraud_probability = 95.0; // High confidence for hard rules
-        $rule_flag = 1;
-        $explain_reason = "Dynamic Rule: " . $dRule['rule_name'];
-        if ($dRule['action'] === 'BLOCK') break; // Stop checking if we hit a BLOCK rule
+$stmt = $conn->prepare("
+    INSERT INTO transactions (card_id, merchant_id, amount, location, transaction_time)
+    VALUES (?, ?, ?, 'Gateway', NOW())
+");
+$stmt->bind_param("iid", $card_id, $merchant_id, $amount_val);
+$stmt->execute();
+
+$transaction_id = $conn->insert_id;
+
+/* -----------------------------
+   SAVE ML RESULTS
+------------------------------*/
+$stmt = $conn->prepare("
+    INSERT INTO fraud_results
+    (transaction_id, rule_flag, rf_prediction, rf_probability,
+     cluster_label, if_prediction, if_anomaly_score,
+     fraud_probability, fraud_flag, hybrid_log)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+");
+
+$rf_pred = $rf_probability >= 0.5 ? 1 : 0;
+$if_pred = $cluster_label === 1 ? 1 : 0;
+
+$stmt->bind_param(
+    "iiidiiddis",
+    $transaction_id,
+    $rule_flag,
+    $rf_pred,
+    $rf_probability,
+    $cluster_label,
+    $if_pred,
+    $if_anomaly_score,
+    $fraud_probability,
+    $is_fraud,
+    $explain_reason
+);
+
+$stmt->execute();
+
+/* -----------------------------
+   CREATE ALERT
+------------------------------*/
+if ($is_fraud) {
+
+    $level = 'Medium';
+    $status = 'Open';
+
+    if ($fraud_probability >= 90 && $rule_flag) {
+        $level = 'Critical';
+        $status = 'Auto-Blocked';
+    } elseif ($fraud_probability >= 70) {
+        $level = 'High';
     }
+
+    $stmt = $conn->prepare("
+        INSERT INTO fraud_alert (transaction_id, fraud_probability, alert_level, alert_status, reason)
+        VALUES (?, ?, ?, ?, ?)
+    ");
+
+    $stmt->bind_param(
+        "idsss",
+        $transaction_id,
+        $fraud_probability,
+        $level,
+        $status,
+        $explain_reason
+    );
+
+    $stmt->execute();
 }
 
-//  ML Decision Integration (Only if rules didn't already flag it as high-risk)
-if ($output !== null) {
-    // Parse the technical DATA_PACK if it exists
-    if (preg_match('/DATA_PACK:prob=([0-9.]+),cluster=([0-9]+),rule=([0-9]+)/', $output, $dataMatches)) {
-        $logistic_score = (float)$dataMatches[1];
-        $cluster_label = (int)$dataMatches[2];
-        if ((int)$dataMatches[3] === 1) $rule_flag = 1;
-    }
-
-    if ($result === "Legitimate" && strpos($output, 'HYBRID_LOG:') !== false) {
-        $parts = explode('HYBRID_LOG:', $output);
-        $ml_result = trim($parts[0]);
-        
-        if (preg_match('/Probability: ([0-9.]+)%/', $parts[1], $matches)) {
-            $ml_prob = (float) $matches[1];
-            // If ML is very confident it's fraud, we accept the ML's decision
-            if ($ml_result === "FRAUD" || $ml_prob > 75) {
-                $result = "FRAUD";
-                $fraud_probability = $ml_prob;
-                
-                // Dynamic Reasoning: Determine WHY the AI likely flagged it
-                if ($raw_amount > 500 && $velocity > 1) {
-                    $explain_reason = "ML: Unusual spending burst for this cardholder";
-                } elseif ($raw_amount > 1000) {
-                    $explain_reason = "ML: Statistical anomaly in transaction amount ($" . number_format($raw_amount, 2) . ")";
-                } elseif ($category === "'Electronics'" || $category === "'Travel'") {
-                    $explain_reason = "ML: Transaction at a high-risk merchant category";
-                } else {
-                    $explain_reason = "ML: Matches historical anomaly in behavioral profile";
-                }
-            }
-        }
-    }
-}
-
-// Database Insertion
-$is_fraud_flag = ($result === "FRAUD") ? 1 : 0;
-$location = "Simulated Gateway";
-
-// Explicitly cast to correct types for MySQL
-$card_id = (int)$card_id;
-$merchant_id = (int)$merchant_id;
-$raw_amount = (float)$raw_amount;
-$fraud_probability = (float)$fraud_probability;
-$is_fraud_flag = (int)$is_fraud_flag;
-$rule_flag = (int)$rule_flag;
-$logistic_score = (float)$logistic_score;
-$cluster_label = (int)$cluster_label;
-
-$stmt = $conn->prepare("INSERT INTO transaction (card_id, merchant_id, amount, location, transaction_time, rule_flag, logistic_score, cluster_label, fraud_probability, fraud_score, fraud_flag) VALUES (?, ?, ?, ?, NOW(), ?, ?, ?, ?, ?, ?)");
-$stmt->bind_param("iidsididdi", $card_id, $merchant_id, $raw_amount, $location, $rule_flag, $logistic_score, $cluster_label, $fraud_probability, $fraud_probability, $is_fraud_flag);
-
-if ($stmt->execute()) {
-    $transaction_id = $conn->insert_id;
-
-    // If it's FRAUD, automatically generate the Analyst Alert
-    if ($is_fraud_flag === 1) {
-        $alert_level = ($fraud_probability > 85) ? 'High' : 'Medium';
-        $alert_status = 'Open';
-
-        if ($fraud_probability >= 95 || strpos($explain_reason, 'Rule:') !== false) {
-            $alert_level = 'Critical';
-            $alert_status = 'Auto-Blocked';
-        }
-
-        $alert_stmt = $conn->prepare("INSERT INTO fraud_alert (transaction_id, fraud_probability, alert_level, alert_status, reason) VALUES (?, ?, ?, ?, ?)");
-        $alert_stmt->bind_param("idsss", $transaction_id, $fraud_probability, $alert_level, $alert_status, $explain_reason);
-        $alert_stmt->execute();
-    }
-
-    echo json_encode([
-        "status" => "success", 
-        "result" => $result, 
-        "transaction_id" => $transaction_id,
-        "score" => $fraud_probability
-    ]);
-} else {
-    echo json_encode(["status" => "error", "message" => $conn->error]);
-}
+/* -----------------------------
+   RESPONSE
+------------------------------*/
+echo json_encode([
+    "status" => "success",
+    "result" => $result,
+    "transaction_id" => $transaction_id,
+    "fraud_probability" => $fraud_probability,
+    "rule_flag" => $rule_flag,
+    "hybrid_log" => $explain_reason
+]);
 ?>

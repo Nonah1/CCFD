@@ -1,6 +1,6 @@
 // static/dashboard.js
 document.addEventListener('DOMContentLoaded', function () {
-    // 1. Dashboard Charts (Management)
+    // 1. Dashboard Charts (Mangemnt)
     const rawData = document.getElementById('chartData');
     if (rawData) {
         const chartData = JSON.parse(rawData.textContent);

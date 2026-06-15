@@ -1,4 +1,4 @@
-// static/management.js - Using Chart.js for convenience with custom styling
+// static/management.js 
 document.addEventListener('DOMContentLoaded', function () {
     // Get the dynamic data passed from PHP
     const rawData = document.getElementById('chartData');

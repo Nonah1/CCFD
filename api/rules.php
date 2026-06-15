@@ -1,6 +1,6 @@
 <?php
 // api/rules.php
-session_start();
+require_once 'session_setup.php';
 require_once 'dbconn.php';
 
 // Only Admins can touch the rules
@@ -13,6 +13,12 @@ $action = $_GET['action'] ?? '';
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if ($action === 'add') {
+        // CSRF protection for rule creation
+        $token = $_POST['csrf_token'] ?? '';
+        if (!hash_equals($_SESSION['csrf_token'] ?? '', $token)) {
+            header('Location: ../views/management.php?status=unauthorized');
+            exit();
+        }
         $name = $conn->real_escape_string($_POST['rule_name']);
         $param = $conn->real_escape_string($_POST['parameter']);
         $op = $conn->real_escape_string($_POST['operator']);

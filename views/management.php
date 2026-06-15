@@ -1,5 +1,4 @@
-<?php
-session_start();
+<?php require_once '../api/session_setup.php';
 require_once '../api/dbconn.php';
 
 if (!isset($_SESSION['user_id']) || $_SESSION['role'] !== 'admin') {
@@ -7,16 +6,17 @@ if (!isset($_SESSION['user_id']) || $_SESSION['role'] !== 'admin') {
     exit();
 }
 
-$today = date('Y-m-d'); // Fixed: MySQL expects YYYY-MM-DD
+$today = date('Y-m-d'); //YYYY-MM-DD
 
 // Kpis for the day
 $statsQuery = $conn->query("SELECT 
-    COUNT(*) as total_count, 
-    SUM(amount) as total_vol,
-    SUM(CASE WHEN fraud_flag = 1 THEN 1 ELSE 0 END) as fraud_count,
-    SUM(CASE WHEN fraud_flag = 1 THEN amount ELSE 0 END) as revenue_blocked
-    FROM transaction 
-    WHERE DATE(transaction_time) = '$today'");
+    COUNT(t.id) as total_count, 
+    SUM(t.amount) as total_vol,
+    SUM(CASE WHEN fr.fraud_flag = 1 THEN 1 ELSE 0 END) as fraud_count,
+    SUM(CASE WHEN fr.fraud_flag = 1 THEN t.amount ELSE 0 END) as revenue_blocked
+    FROM transactions t
+    LEFT JOIN fraud_results fr ON fr.transaction_id = t.id
+    WHERE DATE(t.transaction_time) = '$today'");
 
 $stats = $statsQuery->fetch_assoc();
 $totalTransactions = $stats['total_count'] ?? 0;
@@ -24,26 +24,30 @@ $totalFraud = $stats['fraud_count'] ?? 0;
 $totalAmount = $stats['total_vol'] ?? 0;
 $revenueSaved = $stats['revenue_blocked'] ?? 0;
 
+$alertsQuery = $conn->query("SELECT COUNT(*) as alert_count FROM fraud_alert WHERE DATE(alert_createdat) = '$today'");
+$alertsToday = $alertsQuery->fetch_assoc()['alert_count'] ?? 0;
+
 $fraudRate = $totalTransactions > 0 ? round(($totalFraud / $totalTransactions) * 100, 2) : 0;
 $formattedTotalAmount = number_format($totalAmount, 2);
 $formattedRevenueSaved = number_format($revenueSaved, 2);
 
-// sorting fraud by category
+// sorting fraud by category from alerts
 $fraudByCategory = [];
 $catQuery = $conn->query("SELECT m.merchant_category, COUNT(*) as count 
-                          FROM transaction t 
+                          FROM fraud_alert fa
+                          JOIN transactions t ON fa.transaction_id = t.id
                           JOIN merchant m ON t.merchant_id = m.id 
-                          WHERE t.fraud_flag = 1 AND DATE(t.transaction_time) = '$today'
+                          WHERE DATE(fa.alert_createdat) = '$today'
                           GROUP BY m.merchant_category");
 while ($row = $catQuery->fetch_assoc()) {
     $fraudByCategory[$row['merchant_category']] = (int)$row['count'];
 }
 
-// by the hour
+// by the hour from alert timestamp
 $fraudByHour = array_fill(0, 24, 0);
-$hourQuery = $conn->query("SELECT HOUR(transaction_time) as hr, COUNT(*) as count 
-                           FROM transaction 
-                           WHERE fraud_flag = 1 AND DATE(transaction_time) = '$today'
+$hourQuery = $conn->query("SELECT HOUR(alert_createdat) as hr, COUNT(*) as count 
+                           FROM fraud_alert 
+                           WHERE DATE(alert_createdat) = '$today'
                            GROUP BY hr");
 while ($row = $hourQuery->fetch_assoc()) {
     $fraudByHour[(int)$row['hr']] = (int)$row['count'];
@@ -81,8 +85,9 @@ $chartData = json_encode([
     <!-- Chart.js Library -->
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     <script src="../static/management.js" defer></script>
+    <script src="../static/ui.js" defer></script>
 </head>
-<<body>
+<body>
     <div class="dashboard-wrapper">
         <!-- Sidebar Navigation -->
         <div class="sidebar">
@@ -123,35 +128,25 @@ $chartData = json_encode([
                 </div>
                 <div class="nav-links">
                     <span style="font-size: 14px; color: #7f8c8d;">Welcome, <strong><?php echo htmlspecialchars($_SESSION['first_name'] ?? 'Admin'); ?></strong></span>
+                    <a href="../test_manual.php" class="btn" style="margin-left:12px; padding:8px 12px; background:#2c3e50; color:#fff; border-radius:6px; text-decoration:none;">Run Test</a>
                 </div>
             </div>
             
-            <?php if (isset($_GET['status'])): ?>
-                <div style="background: #d4edda; color: #155724; padding: 12px; border-radius: 6px; margin-bottom: 25px; border: 1px solid #c3e6cb; font-size: 13px;">
-                    <?php 
-                        if ($_GET['status'] == 'rule_added') echo "<strong>Success!</strong> New safety rule has been deployed to the gateway.";
-                        if ($_GET['status'] == 'updated') echo "Rule status updated successfully.";
-                        if ($_GET['status'] == 'deleted') echo "Safety rule removed from system.";
-                        if ($_GET['status'] == 'user_created') echo "<strong>Success!</strong> New user account has been registered.";
-                    ?>
-                </div>
-            <?php endif; ?>
-
             <div class="kpi-container">
                 <div class="kpi-card">
                     <div class="kpi-title">Transactions Today</div>
                     <div class="kpi-value"><?php echo number_format($totalTransactions); ?></div>
                 </div>
                 <div class="kpi-card">
-                    <div class="kpi-title">Volume (Today)</div>
-                    <div class="kpi-value">$<?php echo $formattedTotalAmount; ?></div>
+                    <div class="kpi-title">Alerts Today</div>
+                    <div class="kpi-value"><?php echo number_format($alertsToday); ?></div>
                 </div>
                 <div class="kpi-card">
                     <div class="kpi-title">Revenue Prevented</div>
-                    <div class="kpi-value" style="color: var(--success);">$<?php echo $formattedRevenueSaved; ?></div>
+                    <div class="kpi-value" style="color: var(--success);">Ksh<?php echo $formattedRevenueSaved; ?></div>
                 </div>
                 <div class="kpi-card">
-                    <div class="kpi-title">Fraud Rate</div>
+                    <div class="kpi-title">Fraud Flag Rate</div>
                     <div class="kpi-value" style="color: var(--danger);"><?php echo $fraudRate; ?>%</div>
                 </div>
             </div>
@@ -167,7 +162,7 @@ $chartData = json_encode([
                 </div>
             </div>
 
-            <!-- Rule Engine and Compact Management Sections -->
+            <!-- Rule Engine and Management Sections -->
             <div class="charts-container">
                 <div class="chart-card" style="flex: 2;">
                     <h3>Safety Rules Engine</h3>
@@ -206,6 +201,7 @@ $chartData = json_encode([
                     
                     <div style="margin-top: 20px; padding-top: 15px; border-top: 1px dashed #eee;">
                         <form action="../api/rules.php?action=add" method="POST" class="inline-rule-form">
+                            <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars($_SESSION['csrf_token'] ?? ''); ?>">
                             <input type="text" name="rule_name" placeholder="Rule Name" required style="flex: 1;">
                             <select name="parameter" style="width: 100px;">
                                 <option value="amount">Amount</option>
@@ -239,5 +235,28 @@ $chartData = json_encode([
 
     <script id="chartData" type="application/json"><?php echo $chartData; ?></script>
     <script src="../static/dashboard.js"></script>
+    <script>
+    document.addEventListener('DOMContentLoaded', function(){
+        <?php if (isset($_GET['status'])): ?>
+            <?php
+                $msg = '';
+                if ($_GET['status'] == 'rule_added') {
+                    $msg = 'Success! New safety rule has been deployed to the gateway.';
+                } elseif ($_GET['status'] == 'updated') {
+                    $msg = 'Rule status updated successfully.';
+                } elseif ($_GET['status'] == 'deleted') {
+                    $msg = 'Safety rule removed from system.';
+                } elseif ($_GET['status'] == 'user_created') {
+                    $msg = 'Success! New user account has been registered.';
+                }
+            ?>
+            showPopup('Success', <?php echo json_encode($msg); ?>, 'success');
+        <?php endif; ?>
+
+        <?php if (isset($_GET['error'])): ?>
+            showPopup('Error', <?php echo json_encode($_GET['error']); ?>, 'error');
+        <?php endif; ?>
+    });
+    </script>
 </body>
 </html>

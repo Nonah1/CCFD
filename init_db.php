@@ -36,40 +36,76 @@ $tables = [
     // customer cards
     "CREATE TABLE IF NOT EXISTS card (
         id INT AUTO_INCREMENT PRIMARY KEY,
-        customer_id INT,
-        card_number VARCHAR(19) NOT NULL,
+        customer_id INT NOT NULL,
+        card_number VARCHAR(25) NOT NULL,
         issue_date DATE NOT NULL,
         expiry_date DATE NOT NULL,
         status VARCHAR(50) DEFAULT 'Active',
         FOREIGN KEY (customer_id) REFERENCES customer(id) ON DELETE CASCADE
     )",
-    // transaction tables with fraud results
-    "CREATE TABLE IF NOT EXISTS transaction (
+    // transaction tables 
+    "CREATE TABLE IF NOT EXISTS transactions (
         id INT AUTO_INCREMENT PRIMARY KEY,
         card_id INT NOT NULL,
         merchant_id INT NOT NULL,
         amount DECIMAL(12,2) NOT NULL,
         location VARCHAR(255) NOT NULL,
         transaction_time DATETIME NOT NULL,
-        rule_flag BOOLEAN DEFAULT FALSE,
-        logistic_score FLOAT,
-        cluster_label INT,
-        fraud_probability FLOAT,
-        fraud_score FLOAT,
-        fraud_flag BOOLEAN DEFAULT FALSE,
         FOREIGN KEY (card_id) REFERENCES card(id) ON DELETE CASCADE,
         FOREIGN KEY (merchant_id) REFERENCES merchant(id) ON DELETE CASCADE
+    )",
+       //   rules managed by admins 
+    "CREATE TABLE IF NOT EXISTS rule (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        rule_name VARCHAR(255) NOT NULL,
+        parameter VARCHAR(100) NOT NULL,
+        operator VARCHAR(10) NOT NULL,
+        threshold_value FLOAT NOT NULL,
+        action VARCHAR(20) DEFAULT 'FLAG',
+        is_active BOOLEAN DEFAULT TRUE,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )",
+
+    //fraud results
+    "CREATE TABLE IF NOT EXISTS fraud_results (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        transaction_id INT NOT NULL UNIQUE,
+        rule_flag BOOLEAN DEFAULT FALSE,
+
+        rf_prediction BOOLEAN,
+        rf_probability FLOAT,
+
+        if_prediction BOOLEAN,
+        if_anomaly_score FLOAT,
+
+        cluster_label INT DEFAULT 0,
+
+        hybrid_log TEXT,
+
+        fraud_probability FLOAT,
+        fraud_flag BOOLEAN DEFAULT FALSE,
+        FOREIGN KEY (transaction_id) REFERENCES transactions(id) ON DELETE CASCADE
+    )",
+    // fraud rule matches
+    "CREATE TABLE IF NOT EXISTS fraud_rule_match (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        fraud_result_id INT NOT NULL,
+        rule_id INT NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+
+    FOREIGN KEY (fraud_result_id) REFERENCES fraud_results(id) ON DELETE CASCADE,
+    FOREIGN KEY (rule_id) REFERENCES rule(id) ON DELETE CASCADE
     )",
     // alerts
     "CREATE TABLE IF NOT EXISTS fraud_alert (
         id INT AUTO_INCREMENT PRIMARY KEY,
-        transaction_id INT NOT NULL,
+        transaction_id INT NOT NULL UNIQUE,
         fraud_probability FLOAT NOT NULL,
         alert_level VARCHAR(20) NOT NULL,
         alert_status VARCHAR(20) DEFAULT 'Open',
         reason VARCHAR(255) DEFAULT 'Anomalous Behavior Detected',
         alert_createdat TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-        FOREIGN KEY (transaction_id) REFERENCES transaction(id) ON DELETE CASCADE
+        FOREIGN KEY (transaction_id) REFERENCES transactions(id) ON DELETE CASCADE
     )",
     // investigations opened 
     "CREATE TABLE IF NOT EXISTS investigation (
@@ -84,17 +120,7 @@ $tables = [
         FOREIGN KEY (alert_id) REFERENCES fraud_alert(id) ON DELETE CASCADE,
         FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
     )",
-    //   rules managed by admins 
-    "CREATE TABLE IF NOT EXISTS rule (
-        id INT AUTO_INCREMENT PRIMARY KEY,
-        rule_name VARCHAR(255) NOT NULL,
-        parameter VARCHAR(100) NOT NULL,
-        operator VARCHAR(10) NOT NULL,
-        threshold_value FLOAT NOT NULL,
-        action VARCHAR(20) DEFAULT 'FLAG',
-        is_active BOOLEAN DEFAULT TRUE,
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    )"
+ 
 ];
 
 // 3. Execute the table creations and verify success
@@ -110,7 +136,7 @@ foreach ($tables as $sql) {
 
 if ($success) {
     echo "<h1>Database Setup Complete!</h1>";
-    echo "<p>All system tables (users, merchants, customers, cards, transactions, alerts, investigations, rules) created successfully! </p>";
+    echo "<p>All system tables created successfully! </p>";
     
 }
 $conn->close();

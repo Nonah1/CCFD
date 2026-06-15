@@ -1,5 +1,5 @@
 <?php
-session_start();
+require_once 'session_setup.php';
 require_once 'dbconn.php';
 
 // ensure only admins can generate reports
@@ -21,7 +21,7 @@ if ($type === 'fraud_log') {
     
     $query = "SELECT fa.id, fa.alert_createdat, t.amount, c.card_number, fa.reason 
               FROM fraud_alert fa
-              JOIN transaction t ON fa.transaction_id = t.id
+              JOIN transactions t ON fa.transaction_id = t.id
               JOIN card c ON t.card_id = c.id
               WHERE fa.alert_status = 'Auto-Blocked'
               ORDER BY fa.alert_createdat DESC";
